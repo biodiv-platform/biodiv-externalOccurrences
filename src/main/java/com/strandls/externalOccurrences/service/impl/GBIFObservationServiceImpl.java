@@ -12,6 +12,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -58,6 +60,35 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 		return (value != null && !value.isEmpty()) ? Double.parseDouble(value) : defaultValue;
 	}
 
+	private static final Pattern UUID = Pattern
+			.compile("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+
+	/**
+	 * GBIF publishers whose records every query leaves out
+	 * (gbif_exclude_publishing_org_keys, comma-separated), e.g. IBP, whose own
+	 * observations the IBP portal already shows. Only UUIDs are kept, so they can go
+	 * into the SQL as text.
+	 */
+	private static final List<String> EXCLUDED_PUBLISHING_ORG_KEYS = readExcludedPublishingOrgKeys();
+
+	private static List<String> readExcludedPublishingOrgKeys() {
+		String value = ExternalOccurrencesConfig.getProperty("gbif_exclude_publishing_org_keys");
+		List<String> keys = new ArrayList<>();
+		if (value == null) {
+			return keys;
+		}
+		for (String key : value.split(",")) {
+			key = key.trim();
+			if (UUID.matcher(key).matches()) {
+				keys.add(key.toLowerCase());
+			} else if (!key.isEmpty()) {
+				LoggerFactory.getLogger(GBIFObservationServiceImpl.class)
+						.warn("Ignoring gbif_exclude_publishing_org_keys entry {}: not a UUID", key);
+			}
+		}
+		return keys;
+	}
+
 	/**
 	 * Every query reads the search area from the
 	 * search_area(geojson, point_buffer_m, buffer_m) macro (see {@link DuckDBUtil}):
@@ -75,7 +106,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 
 	private static String buildCountQueryTemplate() {
 		return "SELECT COUNT(DISTINCT o.scientificName) as totalSpecies, COUNT(*) as totalRecords"
-			+ " FROM '%s' o, search_area(?, ?, ?) area"
+			+ " FROM %s o, search_area(?, ?, ?) area"
 			+ " WHERE" + IN_AREA
 			+ "  AND o.scientificName IS NOT NULL";
 	}
@@ -83,7 +114,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 	private static String buildAggregationQueryTemplate() {
 		return "SELECT o.scientificName, COUNT(*) as count, FIRST(o.iucnRedListCategory) as iucnRedListCategory, FIRST(o.species_group) as speciesGroup, FIRST(o.taxonKey) as taxonKey, FIRST(o.iucn_link) as iucnLink"
 			+ ", ANY_VALUE(o.ibp_taxon_id) as taxonId, ANY_VALUE(o.ibp_species_id) as speciesId"
-			+ " FROM '%s' o, search_area(?, ?, ?) area"
+			+ " FROM %s o, search_area(?, ?, ?) area"
 			+ " WHERE" + IN_AREA
 			+ "  AND o.scientificName IS NOT NULL" + " %%FILTERS%%"
 			+ " GROUP BY o.scientificName" + " ORDER BY count DESC"
@@ -92,7 +123,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 
 	private static String buildSpeciesGroupAggregationQueryTemplate() {
 		return "SELECT o.species_group, COUNT(*) as totalCount, COUNT(DISTINCT o.scientificName) as uniqueSpeciesCount"
-			+ " FROM '%s' o, search_area(?, ?, ?) area"
+			+ " FROM %s o, search_area(?, ?, ?) area"
 			+ " WHERE" + IN_AREA
 			+ "  AND o.species_group IS NOT NULL" + " GROUP BY o.species_group"
 			+ " ORDER BY CASE WHEN o.species_group = 'Others' THEN 1 ELSE 0 END, totalCount DESC";
@@ -104,7 +135,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 			+ "), "
 			+ "observed_counts AS ("
 			+ "    SELECT o.iucnRedListCategory, COUNT(*) as totalCount, COUNT(DISTINCT o.scientificName) as uniqueSpeciesCount"
-			+ "    FROM '%s' o, search_area(?, ?, ?) area"
+			+ "    FROM %s o, search_area(?, ?, ?) area"
 			+ "    WHERE" + IN_AREA
 			+ "      AND o.iucnRedListCategory IS NOT NULL"
 			+ "    GROUP BY o.iucnRedListCategory"
@@ -133,7 +164,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 			+ "    SELECT ROUND(o.decimalLatitude, 4) AS lat, ROUND(o.decimalLongitude, 4) AS lon,"
 			+ "        COUNT(*) AS recordCount, COUNT(DISTINCT o.scientificName) AS speciesCount,"
 			+ "        COUNT(*) FILTER (WHERE ST_Intersects(area.polygons, ST_Point(o.decimalLongitude, o.decimalLatitude))) AS polygonCount"
-			+ "    FROM '%s' o, area"
+			+ "    FROM %s o, area"
 			+ "    WHERE" + IN_AREA
 			+ "      AND o.scientificName IS NOT NULL"
 			+ "      %%FILTERS%%"
@@ -280,7 +311,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 				CountResult result = new CountResult(0L, 0L);
 
 				// Build the count query with parquet path and optional filters
-				String query = String.format(buildCountQueryTemplate(), parquetPath)
+				String query = String.format(buildCountQueryTemplate(), parquetSource(conn, parquetPath))
 						+ filterClause(speciesGroup, iucnCategory);
 
 				logger.debug("Executing DuckDB count query with speciesGroup: {}, iucnCategory: {}", speciesGroup, iucnCategory);
@@ -311,7 +342,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 				List<SpeciesAggregation> aggregations = new ArrayList<>();
 
 				// Build the aggregation query with parquet path and optional filters
-				String query = String.format(buildAggregationQueryTemplate(), parquetPath).replace("%FILTERS%",
+				String query = String.format(buildAggregationQueryTemplate(), parquetSource(conn, parquetPath)).replace("%FILTERS%",
 						filterClause(speciesGroup, iucnCategory));
 
 				logger.debug("Executing DuckDB aggregation query with parquet path: {}, limit: {}, offset: {}, speciesGroup: {}, iucnCategory: {}",
@@ -385,7 +416,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 				List<SpeciesGroupAggregation> aggregations = new ArrayList<>();
 
 				// Build the species group aggregation query with parquet path
-				String query = String.format(buildSpeciesGroupAggregationQueryTemplate(), parquetPath);
+				String query = String.format(buildSpeciesGroupAggregationQueryTemplate(), parquetSource(conn, parquetPath));
 
 				logger.debug("Executing DuckDB species group aggregation query with parquet path: {}", parquetPath);
 
@@ -448,7 +479,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 				List<IUCNAggregation> aggregations = new ArrayList<>();
 
 				// Build the IUCN aggregation query with parquet path
-				String query = String.format(buildIUCNAggregationQueryTemplate(), parquetPath);
+				String query = String.format(buildIUCNAggregationQueryTemplate(), parquetSource(conn, parquetPath));
 
 				logger.debug("Executing DuckDB IUCN aggregation query with parquet path: {}", parquetPath);
 
@@ -498,7 +529,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 		final int locationLimit = limit;
 		try {
 			return DuckDBUtil.withConnection(conn -> {
-				String query = String.format(buildOccurrenceLocationQueryTemplate(), parquetPath)
+				String query = String.format(buildOccurrenceLocationQueryTemplate(), parquetSource(conn, parquetPath))
 						.replace("%FILTERS%", filterClause(speciesGroup, iucnCategory));
 
 				logger.debug("Executing DuckDB occurrence location query with limit: {}, speciesGroup: {}, iucnCategory: {}",
@@ -555,7 +586,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 	 */
 	private static final String TAXON_GRID_QUERY_TEMPLATE = "SELECT st_geohash(o.decimalLatitude, o.decimalLongitude, ?) AS geohash,"
 			+ " COUNT(*) AS count"
-			+ " FROM '%s' o"
+			+ " FROM %s o"
 			+ " WHERE o.ibp_taxon_id = ?"
 			+ " AND o.decimalLatitude BETWEEN ? AND ? AND o.decimalLongitude BETWEEN ? AND ?"
 			+ " GROUP BY geohash";
@@ -573,14 +604,13 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 			logger.error("GBIF parquet file path not configured");
 			return new LinkedHashMap<>();
 		}
-		return queryGrid(String.format(TAXON_GRID_QUERY_TEMPLATE, parquetPath), taxonId, precision, top, left, bottom,
-				right);
+		return queryGrid(TAXON_GRID_QUERY_TEMPLATE, parquetPath, taxonId, precision, top, left, bottom, right);
 	}
 
 	/** Record count per geohash cell (pintail st_geohash) for all GBIF records inside a bounding box */
 	private static final String GRID_QUERY_TEMPLATE = "SELECT st_geohash(o.decimalLatitude, o.decimalLongitude, ?) AS geohash,"
 			+ " COUNT(*) AS count"
-			+ " FROM '%s' o"
+			+ " FROM %s o"
 			+ " WHERE o.decimalLatitude BETWEEN ? AND ? AND o.decimalLongitude BETWEEN ? AND ?"
 			+ " GROUP BY geohash";
 
@@ -605,15 +635,13 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 			logger.error("GBIF parquet file path not configured");
 			return new LinkedHashMap<>();
 		}
-		String query = String.format(GRID_QUERY_TEMPLATE, parquetPath);
-
 		if (precision > WHOLE_GRID_MAX_PRECISION) {
-			return queryGrid(query, null, precision, top, left, bottom, right);
+			return queryGrid(GRID_QUERY_TEMPLATE, parquetPath, null, precision, top, left, bottom, right);
 		}
 
 		// a failed query returns an empty grid, which is not kept, so the next request retries
 		Map<String, Long> wholeGrid = WHOLE_GRIDS.computeIfAbsent(precision, p -> {
-			Map<String, Long> grid = queryGrid(query, null, p, null, null, null, null);
+			Map<String, Long> grid = queryGrid(GRID_QUERY_TEMPLATE, parquetPath, null, p, null, null, null, null);
 			return grid.isEmpty() ? null : grid;
 		});
 		if (wholeGrid == null) {
@@ -643,13 +671,13 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 	}
 
 	/**
-	 * Runs a grid query whose parameters are precision, then taxonId when not null,
-	 * then south, north, west and east
+	 * Runs a grid query template on a parquet file; its parameters are precision,
+	 * then taxonId when not null, then south, north, west and east
 	 *
 	 * @return record count per geohash, empty when the query fails
 	 */
-	private Map<String, Long> queryGrid(String query, Long taxonId, int precision, Double top, Double left,
-			Double bottom, Double right) {
+	private Map<String, Long> queryGrid(String template, String parquetPath, Long taxonId, int precision, Double top,
+			Double left, Double bottom, Double right) {
 		// Map bounds can go past the poles and wrap past the antimeridian
 		double north = clamp(top, -90, 90, 90);
 		double south = clamp(bottom, -90, 90, -90);
@@ -658,6 +686,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 
 		try {
 			return DuckDBUtil.withConnection(conn -> {
+				String query = String.format(template, parquetSource(conn, parquetPath));
 				try (PreparedStatement stmt = conn.prepareStatement(query)) {
 					int i = 1;
 					stmt.setInt(i++, precision);
@@ -712,19 +741,19 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 
 	/** Earliest and latest year with a month for one IBP taxon */
 	private static final String TAXON_YEAR_RANGE_QUERY_TEMPLATE = "SELECT MIN(o.year) AS minYear, MAX(o.year) AS maxYear"
-			+ " FROM '%s' o"
+			+ " FROM %s o"
 			+ " WHERE o.ibp_taxon_id = ? AND o.month BETWEEN 1 AND 12 AND o.year IS NOT NULL";
 
 	/** Record count per year and month for one IBP taxon inside a range of years */
 	private static final String TAXON_MONTH_YEAR_QUERY_TEMPLATE = "SELECT o.year AS year, o.month AS month, COUNT(*) AS count"
-			+ " FROM '%s' o"
+			+ " FROM %s o"
 			+ " WHERE o.ibp_taxon_id = ? AND o.month BETWEEN 1 AND 12 AND o.year BETWEEN ? AND ?"
 			+ " GROUP BY o.year, o.month"
 			+ " ORDER BY o.year, o.month";
 
 	private static final String[] MONTH_YEAR_COLUMNS = { "ibp_taxon_id", "year", "month" };
 
-	/** Whether a parquet file has the columns a query needs, per path, checked once */
+	/** Whether a parquet file has the columns a query needs, per path (and column), checked once */
 	private static final Map<String, Boolean> PARQUET_HAS_COLUMNS = new ConcurrentHashMap<>();
 
 	@Override
@@ -747,7 +776,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 				}
 
 				try (PreparedStatement stmt = conn
-						.prepareStatement(String.format(TAXON_YEAR_RANGE_QUERY_TEMPLATE, parquetPath))) {
+						.prepareStatement(String.format(TAXON_YEAR_RANGE_QUERY_TEMPLATE, parquetSource(conn, parquetPath)))) {
 					stmt.setLong(1, taxonId);
 					try (ResultSet rs = stmt.executeQuery()) {
 						if (rs.next() && rs.getObject("minYear") != null) {
@@ -761,7 +790,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 				}
 
 				try (PreparedStatement stmt = conn
-						.prepareStatement(String.format(TAXON_MONTH_YEAR_QUERY_TEMPLATE, parquetPath))) {
+						.prepareStatement(String.format(TAXON_MONTH_YEAR_QUERY_TEMPLATE, parquetSource(conn, parquetPath)))) {
 					stmt.setLong(1, taxonId);
 					stmt.setInt(2, minYear != null ? minYear : response.getMinYear());
 					stmt.setInt(3, maxYear != null ? maxYear : response.getMaxYear());
@@ -794,8 +823,41 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 		if (gridPath == null || gridPath.equals(fullPath)) {
 			return gridPath;
 		}
-		boolean hasColumns = PARQUET_HAS_COLUMNS.computeIfAbsent(gridPath, path -> hasColumns(conn, path, MONTH_YEAR_COLUMNS));
+		boolean hasColumns = PARQUET_HAS_COLUMNS.computeIfAbsent(gridPath, path -> {
+			boolean all = hasColumns(conn, path, MONTH_YEAR_COLUMNS);
+			if (!all) {
+				logger.info("{} has no year/month columns, the month-year counts read gbif_parquet_path", path);
+			}
+			return all;
+		});
 		return hasColumns ? gridPath : fullPath;
+	}
+
+	/**
+	 * What a query reads for a parquet file: the file itself or, when publishers
+	 * are excluded (gbif_exclude_publishing_org_keys) and the file has
+	 * publishingOrgKey, the file without their records. DuckDB pushes the filter
+	 * into the parquet scan, so row groups are still skipped as before.
+	 */
+	private String parquetSource(Connection conn, String path) {
+		String file = "'" + path + "'";
+		if (EXCLUDED_PUBLISHING_ORG_KEYS.isEmpty()) {
+			return file;
+		}
+		boolean hasColumn = PARQUET_HAS_COLUMNS.computeIfAbsent(path + "#publishingOrgKey", key -> {
+			boolean has = hasColumns(conn, path, "publishingOrgKey");
+			if (!has) {
+				logger.warn("{} has no publishingOrgKey column, so records of excluded publishers are kept", path);
+			}
+			return has;
+		});
+		if (!hasColumn) {
+			return file;
+		}
+		String keys = EXCLUDED_PUBLISHING_ORG_KEYS.stream().map(key -> "'" + key + "'")
+				.collect(Collectors.joining(", "));
+		return "(SELECT * FROM " + file + " WHERE publishingOrgKey IS NULL OR publishingOrgKey NOT IN (" + keys
+				+ "))";
 	}
 
 	/** @return whether the parquet file at path has all the columns */
@@ -807,11 +869,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 			while (rs.next()) {
 				present.add(rs.getString("column_name"));
 			}
-			boolean all = present.containsAll(Arrays.asList(columns));
-			if (!all) {
-				logger.info("{} has no year/month columns, the month-year counts read gbif_parquet_path", path);
-			}
-			return all;
+			return present.containsAll(Arrays.asList(columns));
 		} catch (SQLException e) {
 			logger.warn("Could not read the columns of {}", path, e);
 			return false;
