@@ -598,8 +598,10 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 	public Map<String, Long> getGrid(Double top, Double left, Double bottom, Double right, Integer precision) {
 		checkGridPrecision(precision);
 
-		String parquetPath = ExternalOccurrencesConfig.getProperty("gbif_parquet_path");
-		if (parquetPath == null || parquetPath.isEmpty()) {
+		// TODO temporary: the taxon grid copy, which holds only records matched to an IBP taxon,
+		// until gbif_parquet_path is rebuilt from the new download
+		String parquetPath = getTaxonGridParquetPath();
+		if (parquetPath == null) {
 			logger.error("GBIF parquet file path not configured");
 			return new LinkedHashMap<>();
 		}
