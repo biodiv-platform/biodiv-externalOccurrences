@@ -1,7 +1,10 @@
 package com.strandls.externalOccurrences.service;
 
+import java.util.Map;
+
 import com.strandls.externalOccurrences.pojo.response.GBIFObservationResponse;
 import com.strandls.externalOccurrences.pojo.response.IUCNAggregationResponse;
+import com.strandls.externalOccurrences.pojo.response.MonthYearResponse;
 import com.strandls.externalOccurrences.pojo.response.OccurrenceLocationResponse;
 import com.strandls.externalOccurrences.pojo.response.SpeciesGroupAggregationResponse;
 
@@ -56,4 +59,42 @@ public interface GBIFObservationService {
 	 */
 	OccurrenceLocationResponse getOccurrenceLocations(String geoJson, Integer limit, String speciesGroup,
 			String iucnCategory, Double pointBufferKm, Double bufferKm);
+
+	/**
+	 * Count GBIF occurrences matched to an IBP taxon per geohash cell inside a
+	 * bounding box, for a density grid map
+	 *
+	 * @param taxonId IBP taxon id (ibp_taxon_id)
+	 * @param top North edge latitude; null or beyond 90 uses 90
+	 * @param left West edge longitude; null or beyond -180 uses -180
+	 * @param bottom South edge latitude; null or beyond -90 uses -90
+	 * @param right East edge longitude; null or beyond 180 uses 180
+	 * @param precision Geohash length, 1 to 8
+	 * @return Record count per geohash
+	 */
+	Map<String, Long> getTaxonGrid(Long taxonId, Double top, Double left, Double bottom, Double right,
+			Integer precision);
+
+	/**
+	 * Record count per geohash cell for all GBIF occurrences inside a bounding box
+	 *
+	 * @param top       North latitude
+	 * @param left      West longitude
+	 * @param bottom    South latitude
+	 * @param right     East longitude
+	 * @param precision Geohash length, 1 to 8
+	 * @return Record count per geohash
+	 */
+	Map<String, Long> getGrid(Double top, Double left, Double bottom, Double right, Integer precision);
+
+	/**
+	 * Count GBIF occurrences matched to an IBP taxon per year and month, for a
+	 * temporal distribution chart. Records without a year or month are left out.
+	 *
+	 * @param taxonId IBP taxon id (ibp_taxon_id)
+	 * @param minYear First year to count; null for no lower limit
+	 * @param maxYear Last year to count; null for no upper limit
+	 * @return Counts per year and month, and the taxon's earliest and latest year
+	 */
+	MonthYearResponse getTaxonMonthYear(Long taxonId, Integer minYear, Integer maxYear);
 }

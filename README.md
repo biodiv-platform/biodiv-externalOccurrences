@@ -25,7 +25,7 @@ All endpoints take both buffers, each from 0 to `gbif_max_buffer_km`:
 
 | Path | Query params | Response |
 |---|---|---|
-| `/observations` | `offset` (0), `limit` (10), `speciesGroup`, `iucnCategory`, `pointBufferKm`, `bufferKm` | Species in the area with record counts, paginated |
+| `/observations` | `offset` (0), `limit` (10), `speciesGroup`, `iucnCategory`, `pointBufferKm`, `bufferKm` | Species in the area with record counts, paginated. Each species also has `taxonId` (IBP taxon matched to the GBIF name) and `speciesId` (its IBP species page); both are null when there is no match |
 | `/species-group-aggregation` | `pointBufferKm`, `bufferKm` | Records and species per species group, `Others` last |
 | `/iucn-aggregation` | `pointBufferKm`, `bufferKm` | Records and species per IUCN category, including categories with zero |
 | `/occurrence-locations` | `limit` (5000, max 10000), `speciesGroup`, `iucnCategory`, `pointBufferKm`, `bufferKm` | Locations inside the search area, flagged `insidePolygon` (inside the input's own polygons). `insideGeometry` is always `true` and `totalRecords` always equals `insideRecords`; both are kept for compatibility. Also returns the exact `searchArea` as GeoJSON, the `pointBufferKm` and `bufferKm` used, and record totals `insideRecords` and `polygonRecords`, so a map can draw exactly what was counted |
@@ -40,6 +40,31 @@ Content-Type: application/json
 
 {"type":"Point","coordinates":[94.9022,26.4633]}
 ```
+
+### Taxon grid
+
+`GET /v1/gbif/taxon/{taxonId}/grid` takes no body. It returns `{geohash: count}`: the number of GBIF records matched to the IBP taxon `taxonId` (`ibp_taxon_id`) in each geohash cell inside a bounding box. This is the shape the naksha grid layer expects, and the IBP species page Occurrence map uses it.
+
+| Query param | |
+|---|---|
+| `top`, `left`, `bottom`, `right` | Bounding box in degrees; values past ±90/±180 are clamped, missing ones mean the whole world |
+| `precision` | Geohash length, 1 to 8; anything else returns `400` |
+
+```
+GET /externalOccurrences-api/api/v1/gbif/taxon/164696/grid?top=38&left=65&bottom=5&right=100&precision=4
+```
+
+### Grid of all records
+
+`GET /v1/gbif/grid` takes the same query params and returns the same `{geohash: count}`, counting every GBIF record in `gbif_parquet_path` rather than one taxon. The IBP homepage map uses it.
+
+```
+GET /externalOccurrences-api/api/v1/gbif/grid?top=38&left=65&bottom=5&right=100&precision=4
+```
+
+A zoomed-out view covers nearly every record, so a query at precision 4 or less would aggregate the whole file each time (about 2 s for 65M records). Instead, the first request at each such precision builds the grid of the whole file and keeps it in memory, and later requests only pick the cells that overlap the bounding box; at those precisions a cell on the edge of the box counts all its records. The grids are kept until the service restarts, so restart it after replacing the parquet file.
+
+Geohashes come from `st_geohash` in the [pintail](https://duckdb.org/community_extensions/extensions/pintail) community extension. pintail needs DuckDB 1.5.5 or later.
 
 ## How the search area is built
 
@@ -98,6 +123,7 @@ The `BETWEEN` bounding-box test is cheap and keeps the exact `ST_Intersects` tes
 | `gbif_point_buffer_km` | Buffer around points when `pointBufferKm` is not sent (default 10) |
 | `gbif_buffer_km` | Buffer around lines and polygons when `bufferKm` is not sent (default 1) |
 | `gbif_max_buffer_km` | Largest `pointBufferKm` or `bufferKm` accepted (default 100) |
-| `duckdb_database_path` | DuckDB file; holds the installed spatial extension |
+| `gbif_exclude_publishing_org_keys` | GBIF publishers (`publishingOrgKey`, comma-separated) whose records every endpoint leaves out; empty keeps all. Set to India Biodiversity Portal (`62431bdf-fa0c-452b-afce-be14884a47ff`), whose own observations the IBP portal already shows. A file without a `publishingOrgKey` column is read unfiltered, with a warning in the log |
+| `duckdb_database_path` | DuckDB file; holds the installed spatial extension. `pintail` is installed from the community repository on first start, so the server needs network access once |
 | `duckdb_memory_limit` | Shared by all queries (default 50MB) |
 | `duckdb_temp_directory` | Where DuckDB spills when over the memory limit |
