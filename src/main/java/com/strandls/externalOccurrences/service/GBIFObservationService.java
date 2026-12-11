@@ -88,6 +88,26 @@ public interface GBIFObservationService {
 	Map<String, Long> getGrid(Double top, Double left, Double bottom, Double right, Integer precision);
 
 	/**
+	 * Record count per geohash cell inside a bounding box for GBIF occurrences in
+	 * any of the given taxa, matched on GBIF's own classification columns. Used
+	 * for the taxonomic rules of IBP user groups.
+	 *
+	 * @param taxaJson  JSON array of taxa, each {"rank", "name", "kingdom"}: rank
+	 *                  is kingdom, phylum, class, order, family, genus or species,
+	 *                  name the value of that column, and kingdom (optional) also
+	 *                  has to match, for genus and species names used in more than
+	 *                  one kingdom
+	 * @param top       North latitude
+	 * @param left      West longitude
+	 * @param bottom    South latitude
+	 * @param right     East longitude
+	 * @param precision Geohash length, 1 to 8
+	 * @return Record count per geohash
+	 */
+	Map<String, Long> getClassificationGrid(String taxaJson, Double top, Double left, Double bottom, Double right,
+			Integer precision);
+
+	/**
 	 * Count GBIF occurrences matched to an IBP taxon per year and month, for a
 	 * temporal distribution chart. Records without a year or month are left out.
 	 *

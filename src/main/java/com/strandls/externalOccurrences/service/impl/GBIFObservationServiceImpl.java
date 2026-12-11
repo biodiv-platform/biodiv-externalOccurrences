@@ -8,9 +8,12 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -23,6 +26,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import com.strandls.externalOccurrences.ExternalOccurrencesConfig;
+import com.strandls.externalOccurrences.pojo.ClassificationTaxon;
 import com.strandls.externalOccurrences.pojo.IUCNAggregation;
 import com.strandls.externalOccurrences.pojo.MonthYearCount;
 import com.strandls.externalOccurrences.pojo.OccurrenceLocation;
@@ -580,9 +584,9 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 
 	/**
 	 * Record count per geohash cell (pintail st_geohash) for one IBP taxon inside
-	 * a bounding box. Reads only ibp_taxon_id, decimalLatitude and
-	 * decimalLongitude: the gbif_taxon_grid_parquet_path copy holds just these, so
-	 * a new column used here must be added to that file too.
+	 * a bounding box. The grid queries read only columns that the
+	 * gbif_taxon_grid_parquet_path copy holds, so a new column used here must be
+	 * added to that file too.
 	 */
 	private static final String TAXON_GRID_QUERY_TEMPLATE = "SELECT st_geohash(o.decimalLatitude, o.decimalLongitude, ?) AS geohash,"
 			+ " COUNT(*) AS count"
@@ -604,7 +608,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 			logger.error("GBIF parquet file path not configured");
 			return new LinkedHashMap<>();
 		}
-		return queryGrid(TAXON_GRID_QUERY_TEMPLATE, parquetPath, taxonId, precision, top, left, bottom, right);
+		return queryGrid(TAXON_GRID_QUERY_TEMPLATE, parquetPath, List.of(taxonId), precision, top, left, bottom, right);
 	}
 
 	/** Record count per geohash cell (pintail st_geohash) for all GBIF records inside a bounding box */
@@ -628,24 +632,171 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 	public Map<String, Long> getGrid(Double top, Double left, Double bottom, Double right, Integer precision) {
 		checkGridPrecision(precision);
 
-		// TODO temporary: the taxon grid copy, which holds only records matched to an IBP taxon,
-		// until gbif_parquet_path is rebuilt from the new download
+		// the taxon grid copy holds every record, matched to an IBP taxon or not, and is much
+		// smaller than gbif_parquet_path
 		String parquetPath = getTaxonGridParquetPath();
 		if (parquetPath == null) {
 			logger.error("GBIF parquet file path not configured");
 			return new LinkedHashMap<>();
 		}
 		if (precision > WHOLE_GRID_MAX_PRECISION) {
-			return queryGrid(GRID_QUERY_TEMPLATE, parquetPath, null, precision, top, left, bottom, right);
+			return queryGrid(GRID_QUERY_TEMPLATE, parquetPath, List.of(), precision, top, left, bottom, right);
 		}
 
 		// a failed query returns an empty grid, which is not kept, so the next request retries
 		Map<String, Long> wholeGrid = WHOLE_GRIDS.computeIfAbsent(precision, p -> {
-			Map<String, Long> grid = queryGrid(GRID_QUERY_TEMPLATE, parquetPath, null, p, null, null, null, null);
+			Map<String, Long> grid = queryGrid(GRID_QUERY_TEMPLATE, parquetPath, List.of(), p, null, null, null, null);
 			return grid.isEmpty() ? null : grid;
 		});
-		if (wholeGrid == null) {
+		return cellsInBox(wholeGrid, top, left, bottom, right);
+	}
+
+	/** GBIF classification column for each rank a taxon can be matched on */
+	private static final Map<String, String> CLASSIFICATION_COLUMNS = Map.of("kingdom", "kingdom", "phylum", "phylum",
+			"class", "class", "order", "\"order\"", "family", "family", "genus", "genus", "species", "species");
+	private static final String[] CLASSIFICATION_COLUMN_NAMES = { "kingdom", "phylum", "class", "order", "family",
+			"genus", "species" };
+	private static final int MAX_CLASSIFICATION_TAXA = 100;
+
+	/**
+	 * Zoomed-out classification grids (precision up to WHOLE_GRID_MAX_PRECISION) of
+	 * the whole file, as for getGrid, per precision and list of taxa. A group's
+	 * taxa rarely change, so the same few lists come back; the least recently used
+	 * grids are dropped once more than CLASSIFICATION_GRIDS_KEPT are kept.
+	 */
+	private static final int CLASSIFICATION_GRIDS_KEPT = 200;
+	private static final Map<String, Map<String, Long>> CLASSIFICATION_GRIDS = Collections
+			.synchronizedMap(new LinkedHashMap<String, Map<String, Long>>(16, 0.75f, true) {
+				private static final long serialVersionUID = 1L;
+
+				@Override
+				protected boolean removeEldestEntry(Map.Entry<String, Map<String, Long>> eldest) {
+					return size() > CLASSIFICATION_GRIDS_KEPT;
+				}
+			});
+
+	@Override
+	public Map<String, Long> getClassificationGrid(String taxaJson, Double top, Double left, Double bottom,
+			Double right, Integer precision) {
+		checkGridPrecision(precision);
+		List<ClassificationTaxon> taxa = parseClassificationTaxa(taxaJson);
+
+		String parquetPath = getTaxonGridParquetPath();
+		if (parquetPath == null) {
+			logger.error("GBIF parquet file path not configured");
 			return new LinkedHashMap<>();
+		}
+		if (!hasClassificationColumns(parquetPath)) {
+			return new LinkedHashMap<>();
+		}
+
+		// one condition per taxon; any of them is enough. Column names come from
+		// CLASSIFICATION_COLUMNS, values are bound as parameters
+		List<Object> values = new ArrayList<>();
+		String conditions = taxa.stream().map(taxon -> {
+			String condition = "o." + CLASSIFICATION_COLUMNS.get(taxon.getRank()) + " = ?";
+			values.add(taxon.getName());
+			if (taxon.getKingdom() != null) {
+				condition = "(" + condition + " AND o.kingdom = ?)";
+				values.add(taxon.getKingdom());
+			}
+			return condition;
+		}).collect(Collectors.joining(" OR "));
+		String template = "SELECT st_geohash(o.decimalLatitude, o.decimalLongitude, ?) AS geohash, COUNT(*) AS count"
+				+ " FROM %s o WHERE (" + conditions + ")"
+				+ " AND o.decimalLatitude BETWEEN ? AND ? AND o.decimalLongitude BETWEEN ? AND ?"
+				+ " GROUP BY geohash";
+
+		if (precision > WHOLE_GRID_MAX_PRECISION) {
+			return queryGrid(template, parquetPath, values, precision, top, left, bottom, right);
+		}
+
+		String key = precision + "|" + taxa.stream()
+				.map(taxon -> taxon.getRank() + ":" + taxon.getName() + ":" + taxon.getKingdom())
+				.collect(Collectors.joining("|"));
+		Map<String, Long> wholeGrid = CLASSIFICATION_GRIDS.get(key);
+		if (wholeGrid == null) {
+			// built outside the lock, so a slow query doesn't hold up other groups; a failed
+			// (empty) grid is not kept, so the next request retries
+			wholeGrid = queryGrid(template, parquetPath, values, precision, null, null, null, null);
+			if (!wholeGrid.isEmpty()) {
+				CLASSIFICATION_GRIDS.put(key, wholeGrid);
+			}
+		}
+		return cellsInBox(wholeGrid, top, left, bottom, right);
+	}
+
+	/**
+	 * @return the taxa in the JSON array, with rank lowercased, blank kingdoms
+	 *         dropped, duplicates removed and sorted, so the same taxa in any order
+	 *         give the same grid key
+	 */
+	private static List<ClassificationTaxon> parseClassificationTaxa(String taxaJson) {
+		List<ClassificationTaxon> taxa;
+		try {
+			taxa = taxaJson == null ? null
+					: MAPPER.readValue(taxaJson, new TypeReference<List<ClassificationTaxon>>() {
+					});
+		} catch (JsonProcessingException e) {
+			throw new IllegalArgumentException("Body must be a JSON array of {rank, name, kingdom}");
+		}
+		if (taxa == null || taxa.isEmpty()) {
+			throw new IllegalArgumentException("At least one taxon is required");
+		}
+		if (taxa.size() > MAX_CLASSIFICATION_TAXA) {
+			throw new IllegalArgumentException("At most " + MAX_CLASSIFICATION_TAXA + " taxa are allowed");
+		}
+
+		Map<String, ClassificationTaxon> unique = new TreeMap<>();
+		for (ClassificationTaxon taxon : taxa) {
+			String rank = taxon == null || taxon.getRank() == null ? null
+					: taxon.getRank().trim().toLowerCase(Locale.ROOT);
+			if (!CLASSIFICATION_COLUMNS.containsKey(rank)) {
+				throw new IllegalArgumentException(
+						"rank must be one of " + String.join(", ", CLASSIFICATION_COLUMN_NAMES));
+			}
+			String name = taxon.getName() == null ? "" : taxon.getName().trim();
+			if (name.isEmpty()) {
+				throw new IllegalArgumentException("name is required for every taxon");
+			}
+			String kingdom = taxon.getKingdom() == null || taxon.getKingdom().isBlank() ? null
+					: taxon.getKingdom().trim();
+			unique.put(rank + ":" + name + ":" + kingdom, new ClassificationTaxon(rank, name, kingdom));
+		}
+		return new ArrayList<>(unique.values());
+	}
+
+	/**
+	 * @return whether the grid file has the classification columns, checked once
+	 *         per file; a failed check is not kept, so the next request retries
+	 */
+	private boolean hasClassificationColumns(String parquetPath) {
+		Boolean has = PARQUET_HAS_COLUMNS.computeIfAbsent(parquetPath + "#classification", key -> {
+			try {
+				boolean all = DuckDBUtil.withConnection(conn -> hasColumns(conn, parquetPath, CLASSIFICATION_COLUMN_NAMES));
+				if (!all) {
+					logger.error("{} has no GBIF classification columns ({}); rebuild it to use the classification grid",
+							parquetPath, String.join(", ", CLASSIFICATION_COLUMN_NAMES));
+				}
+				return all;
+			} catch (SQLException e) {
+				logger.error("Could not read the columns of {}", parquetPath, e);
+				return null;
+			}
+		});
+		return Boolean.TRUE.equals(has);
+	}
+
+	/**
+	 * @return the cells of a kept whole-file grid that overlap the bounding box;
+	 *         empty when grid is null. A cell on the edge of the box keeps all its
+	 *         records.
+	 */
+	private static Map<String, Long> cellsInBox(Map<String, Long> wholeGrid, Double top, Double left, Double bottom,
+			Double right) {
+		Map<String, Long> grid = new LinkedHashMap<>();
+		if (wholeGrid == null) {
+			return grid;
 		}
 
 		double north = clamp(top, -90, 90, 90);
@@ -653,7 +804,6 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 		double east = clamp(right, -180, 180, 180);
 		double west = clamp(left, -180, 180, -180);
 
-		Map<String, Long> grid = new LinkedHashMap<>();
 		wholeGrid.forEach((geohash, count) -> {
 			double[] cell = geohashBounds(geohash);
 			if (cell[0] <= north && cell[1] >= south && cell[2] <= east && cell[3] >= west) {
@@ -672,12 +822,12 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 
 	/**
 	 * Runs a grid query template on a parquet file; its parameters are precision,
-	 * then taxonId when not null, then south, north, west and east
+	 * then filterValues in order, then south, north, west and east
 	 *
 	 * @return record count per geohash, empty when the query fails
 	 */
-	private Map<String, Long> queryGrid(String template, String parquetPath, Long taxonId, int precision, Double top,
-			Double left, Double bottom, Double right) {
+	private Map<String, Long> queryGrid(String template, String parquetPath, List<Object> filterValues, int precision,
+			Double top, Double left, Double bottom, Double right) {
 		// Map bounds can go past the poles and wrap past the antimeridian
 		double north = clamp(top, -90, 90, 90);
 		double south = clamp(bottom, -90, 90, -90);
@@ -690,8 +840,8 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 				try (PreparedStatement stmt = conn.prepareStatement(query)) {
 					int i = 1;
 					stmt.setInt(i++, precision);
-					if (taxonId != null) {
-						stmt.setLong(i++, taxonId);
+					for (Object value : filterValues) {
+						stmt.setObject(i++, value);
 					}
 					stmt.setDouble(i++, south);
 					stmt.setDouble(i++, north);
@@ -705,8 +855,8 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 						}
 					}
 
-					logger.debug("Found {} grid cells for {} at precision {}", grid.size(),
-							taxonId != null ? "taxon " + taxonId : "all records", precision);
+					logger.debug("Found {} grid cells for filter {} at precision {}", grid.size(), filterValues,
+							precision);
 					return grid;
 				}
 			});

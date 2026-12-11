@@ -172,6 +172,30 @@ public class GBIFObservationController {
 		}
 	}
 
+	@POST
+	@Path(ApiConstants.GRID)
+	@Consumes(MediaType.APPLICATION_JSON)
+	@Produces(MediaType.APPLICATION_JSON)
+	@Operation(summary = "Get GBIF occurrence grid for taxa by GBIF classification", description = "Returns record counts per geohash cell inside the bounding box for GBIF occurrences in any of the taxa, matched on GBIF's kingdom to species columns. Used for the taxonomic rules of IBP user groups", responses = {
+			@ApiResponse(responseCode = "200", description = "Success", content = @Content(schema = @Schema(implementation = Map.class))),
+			@ApiResponse(responseCode = "400", description = "Invalid taxa or precision out of range", content = @Content(schema = @Schema(implementation = String.class))),
+			@ApiResponse(responseCode = "500", description = "Could not get the data", content = @Content(schema = @Schema(implementation = String.class))) })
+	public Response getClassificationGrid(@QueryParam("top") Double top, @QueryParam("left") Double left,
+			@QueryParam("bottom") Double bottom, @QueryParam("right") Double right,
+			@Parameter(description = "Geohash length, 1 to 8") @QueryParam("precision") Integer precision,
+			@Parameter(description = "JSON array of taxa, e.g. [{\"rank\": \"family\", \"name\": \"Hesperiidae\"}, "
+					+ "{\"rank\": \"genus\", \"name\": \"Oenanthe\", \"kingdom\": \"Animalia\"}]. rank is kingdom, phylum, "
+					+ "class, order, family, genus or species; kingdom is optional") String taxa)
+			throws ExternalOccurrencesException {
+		try {
+			Map<String, Long> response = gbifObservationService.getClassificationGrid(taxa, top, left, bottom, right,
+					precision);
+			return Response.status(Status.OK).entity(response).build();
+		} catch (Exception e) {
+			throw new ExternalOccurrencesException(e);
+		}
+	}
+
 	@GET
 	@Path(ApiConstants.TAXON + "/{taxonId}" + ApiConstants.MONTH_YEAR)
 	@Produces(MediaType.APPLICATION_JSON)
