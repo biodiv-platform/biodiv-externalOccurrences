@@ -54,6 +54,16 @@ Content-Type: application/json
 GET /externalOccurrences-api/api/v1/gbif/taxon/164696/grid?top=38&left=65&bottom=5&right=100&precision=4
 ```
 
+### Grid of all records
+
+`GET /v1/gbif/grid` takes the same query params and returns the same `{geohash: count}`, counting every GBIF record in `gbif_parquet_path` rather than one taxon. The IBP homepage map uses it.
+
+```
+GET /externalOccurrences-api/api/v1/gbif/grid?top=38&left=65&bottom=5&right=100&precision=4
+```
+
+A zoomed-out view covers nearly every record, so a query at precision 4 or less would aggregate the whole file each time (about 2 s for 65M records). Instead, the first request at each such precision builds the grid of the whole file and keeps it in memory, and later requests only pick the cells that overlap the bounding box; at those precisions a cell on the edge of the box counts all its records. The grids are kept until the service restarts, so restart it after replacing the parquet file.
+
 Geohashes come from `st_geohash` in the [pintail](https://duckdb.org/community_extensions/extensions/pintail) community extension. pintail needs DuckDB 1.5.5 or later.
 
 ## How the search area is built
@@ -113,6 +123,7 @@ The `BETWEEN` bounding-box test is cheap and keeps the exact `ST_Intersects` tes
 | `gbif_point_buffer_km` | Buffer around points when `pointBufferKm` is not sent (default 10) |
 | `gbif_buffer_km` | Buffer around lines and polygons when `bufferKm` is not sent (default 1) |
 | `gbif_max_buffer_km` | Largest `pointBufferKm` or `bufferKm` accepted (default 100) |
+| `gbif_exclude_publishing_org_keys` | GBIF publishers (`publishingOrgKey`, comma-separated) whose records every endpoint leaves out; empty keeps all. Set to India Biodiversity Portal (`62431bdf-fa0c-452b-afce-be14884a47ff`), whose own observations the IBP portal already shows. A file without a `publishingOrgKey` column is read unfiltered, with a warning in the log |
 | `duckdb_database_path` | DuckDB file; holds the installed spatial extension. `pintail` is installed from the community repository on first start, so the server needs network access once |
 | `duckdb_memory_limit` | Shared by all queries (default 50MB) |
 | `duckdb_temp_directory` | Where DuckDB spills when over the memory limit |
