@@ -176,19 +176,21 @@ public class GBIFObservationController {
 	@Path(ApiConstants.GRID)
 	@Consumes(MediaType.APPLICATION_JSON)
 	@Produces(MediaType.APPLICATION_JSON)
-	@Operation(summary = "Get GBIF occurrence grid for taxa by GBIF classification", description = "Returns record counts per geohash cell inside the bounding box for GBIF occurrences in any of the taxa, matched on GBIF's kingdom to species columns. Used for the taxonomic rules of IBP user groups", responses = {
+	@Operation(summary = "Get GBIF occurrence grid for a filter", description = "Returns record counts per geohash cell inside the bounding box for GBIF occurrences that match the filter: an IBP taxon, taxa by GBIF classification (kingdom to species columns) and an area, inside or outside. Used for the taxonomic and spatial rules of IBP user groups", responses = {
 			@ApiResponse(responseCode = "200", description = "Success", content = @Content(schema = @Schema(implementation = Map.class))),
-			@ApiResponse(responseCode = "400", description = "Invalid taxa or precision out of range", content = @Content(schema = @Schema(implementation = String.class))),
+			@ApiResponse(responseCode = "400", description = "Invalid filter or precision out of range", content = @Content(schema = @Schema(implementation = String.class))),
 			@ApiResponse(responseCode = "500", description = "Could not get the data", content = @Content(schema = @Schema(implementation = String.class))) })
-	public Response getClassificationGrid(@QueryParam("top") Double top, @QueryParam("left") Double left,
+	public Response getFilteredGrid(@QueryParam("top") Double top, @QueryParam("left") Double left,
 			@QueryParam("bottom") Double bottom, @QueryParam("right") Double right,
 			@Parameter(description = "Geohash length, 1 to 8") @QueryParam("precision") Integer precision,
-			@Parameter(description = "JSON array of taxa, e.g. [{\"rank\": \"family\", \"name\": \"Hesperiidae\"}, "
-					+ "{\"rank\": \"genus\", \"name\": \"Oenanthe\", \"kingdom\": \"Animalia\"}]. rank is kingdom, phylum, "
-					+ "class, order, family, genus or species; kingdom is optional") String taxa)
+			@Parameter(description = "Either a JSON array of taxa or an object with any of taxonId (IBP taxon), taxa, "
+					+ "area (any GeoJSON) and outsideArea (true: the records outside the area). A taxon is {\"rank\", "
+					+ "\"name\", \"kingdom\"}; rank is kingdom, phylum, class, order, family, genus or species and kingdom "
+					+ "is optional. E.g. {\"taxa\": [{\"rank\": \"family\", \"name\": \"Hesperiidae\"}], \"area\": "
+					+ "{\"type\": \"Polygon\", \"coordinates\": [...]}}") String filter)
 			throws ExternalOccurrencesException {
 		try {
-			Map<String, Long> response = gbifObservationService.getClassificationGrid(taxa, top, left, bottom, right,
+			Map<String, Long> response = gbifObservationService.getFilteredGrid(filter, top, left, bottom, right,
 					precision);
 			return Response.status(Status.OK).entity(response).build();
 		} catch (Exception e) {

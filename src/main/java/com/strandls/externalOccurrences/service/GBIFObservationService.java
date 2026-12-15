@@ -88,23 +88,27 @@ public interface GBIFObservationService {
 	Map<String, Long> getGrid(Double top, Double left, Double bottom, Double right, Integer precision);
 
 	/**
-	 * Record count per geohash cell inside a bounding box for GBIF occurrences in
-	 * any of the given taxa, matched on GBIF's own classification columns. Used
-	 * for the taxonomic rules of IBP user groups.
+	 * Record count per geohash cell inside a bounding box for the GBIF occurrences
+	 * that match a filter. Used for the rules of IBP user groups: their taxonomic
+	 * rules (taxa) and spatial rules (area).
 	 *
-	 * @param taxaJson  JSON array of taxa, each {"rank", "name", "kingdom"}: rank
-	 *                  is kingdom, phylum, class, order, family, genus or species,
-	 *                  name the value of that column, and kingdom (optional) also
-	 *                  has to match, for genus and species names used in more than
-	 *                  one kingdom
-	 * @param top       North latitude
-	 * @param left      West longitude
-	 * @param bottom    South latitude
-	 * @param right     East longitude
-	 * @param precision Geohash length, 1 to 8
+	 * @param filterJson Either a JSON array of taxa, or an object with any of:
+	 *                   "taxonId" (IBP taxon, ibp_taxon_id), "taxa" (that array),
+	 *                   "area" (any GeoJSON) and "outsideArea" (true keeps the
+	 *                   records outside the area instead). Each taxon is {"rank",
+	 *                   "name", "kingdom"}: rank is kingdom, phylum, class, order,
+	 *                   family, genus or species, name the value of that column, and
+	 *                   kingdom (optional) also has to match, for genus and species
+	 *                   names used in more than one kingdom. All the given parts
+	 *                   have to match; any one of the taxa is enough
+	 * @param top        North latitude
+	 * @param left       West longitude
+	 * @param bottom     South latitude
+	 * @param right      East longitude
+	 * @param precision  Geohash length, 1 to 8
 	 * @return Record count per geohash
 	 */
-	Map<String, Long> getClassificationGrid(String taxaJson, Double top, Double left, Double bottom, Double right,
+	Map<String, Long> getFilteredGrid(String filterJson, Double top, Double left, Double bottom, Double right,
 			Integer precision);
 
 	/**

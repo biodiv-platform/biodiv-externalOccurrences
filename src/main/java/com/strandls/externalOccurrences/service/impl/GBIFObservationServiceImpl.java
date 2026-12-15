@@ -1,7 +1,10 @@
 package com.strandls.externalOccurrences.service.impl;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -9,6 +12,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -18,11 +22,18 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
+import org.locationtech.jts.algorithm.locate.IndexedPointInAreaLocator;
+import org.locationtech.jts.geom.Coordinate;
+import org.locationtech.jts.geom.Geometry;
+import org.locationtech.jts.geom.Location;
+import org.locationtech.jts.io.ParseException;
+import org.locationtech.jts.io.WKBReader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import com.strandls.externalOccurrences.ExternalOccurrencesConfig;
@@ -659,71 +670,325 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 	private static final int MAX_CLASSIFICATION_TAXA = 100;
 
 	/**
-	 * Zoomed-out classification grids (precision up to WHOLE_GRID_MAX_PRECISION) of
-	 * the whole file, as for getGrid, per precision and list of taxa. A group's
-	 * taxa rarely change, so the same few lists come back; the least recently used
-	 * grids are dropped once more than CLASSIFICATION_GRIDS_KEPT are kept.
+	 * Zoomed-out filtered grids (precision up to WHOLE_GRID_MAX_PRECISION) of the
+	 * whole file, as for getGrid, per precision and filter, for filters without a
+	 * taxonId (a taxon's query is fast anyway). A group's rules rarely change, so
+	 * the same few filters come back; the least recently used grids are dropped
+	 * once more than FILTERED_GRIDS_KEPT are kept.
 	 */
-	private static final int CLASSIFICATION_GRIDS_KEPT = 200;
-	private static final Map<String, Map<String, Long>> CLASSIFICATION_GRIDS = Collections
+	private static final int FILTERED_GRIDS_KEPT = 200;
+	private static final Map<String, Map<String, Long>> FILTERED_GRIDS = Collections
 			.synchronizedMap(new LinkedHashMap<String, Map<String, Long>>(16, 0.75f, true) {
 				private static final long serialVersionUID = 1L;
 
 				@Override
 				protected boolean removeEldestEntry(Map.Entry<String, Map<String, Long>> eldest) {
-					return size() > CLASSIFICATION_GRIDS_KEPT;
+					return size() > FILTERED_GRIDS_KEPT;
 				}
 			});
 
+	/** What getFilteredGrid keeps: all the given parts have to match */
+	private static final class GridFilter {
+		/** IBP taxon (ibp_taxon_id), or null */
+		private final Long taxonId;
+		/** GBIF classification taxa, any of which matches; empty for none */
+		private final List<ClassificationTaxon> taxa;
+		/** Area as a flat GeometryCollection (GeoJsonUtil), or null */
+		private final String area;
+		/** true keeps the records outside the area instead of inside */
+		private final boolean outsideArea;
+
+		private GridFilter(Long taxonId, List<ClassificationTaxon> taxa, String area, boolean outsideArea) {
+			this.taxonId = taxonId;
+			this.taxa = taxa;
+			this.area = area;
+			this.outsideArea = outsideArea;
+		}
+
+		/** @return a key that is the same for the same filter, for the kept grids */
+		private String key() {
+			String taxaKey = taxa.stream()
+					.map(taxon -> taxon.getRank() + ":" + taxon.getName() + ":" + taxon.getKingdom())
+					.collect(Collectors.joining("|"));
+			return taxonId + "|" + taxaKey + "|" + (area == null ? null : sha256(area)) + "|" + outsideArea;
+		}
+	}
+
+	/**
+	 * The polygons of an area (any GeoJSON, flattened by GeoJsonUtil), made valid
+	 * as for the CCA endpoints, as hex WKB for JTS, with their bounding box.
+	 * Parameter: the area.
+	 */
+	private static final String AREA_POLYGONS = "SELECT ST_AsHEXWKB(g) AS wkb, ST_IsEmpty(g) AS empty,"
+			+ " ST_XMin(g) AS x0, ST_XMax(g) AS x1, ST_YMin(g) AS y0, ST_YMax(g) AS y1"
+			+ " FROM (SELECT ST_CollectionExtract(ST_MakeValid(ST_GeomFromGeoJSON(?)), 3) AS g)";
+
+	/** An area's polygons, indexed for point-in-polygon tests, and their bounding box */
+	private static final class IndexedArea {
+		private final IndexedPointInAreaLocator locator;
+		private final double west;
+		private final double east;
+		private final double south;
+		private final double north;
+
+		private IndexedArea(Geometry polygons, double west, double east, double south, double north) {
+			this.locator = new IndexedPointInAreaLocator(polygons);
+			this.west = west;
+			this.east = east;
+			this.south = south;
+			this.north = north;
+		}
+
+		/** @return whether the point is in the area; a point on the boundary is, as for ST_Intersects */
+		private boolean contains(double longitude, double latitude) {
+			return locator.locate(new Coordinate(longitude, latitude)) != Location.EXTERIOR;
+		}
+	}
+
 	@Override
-	public Map<String, Long> getClassificationGrid(String taxaJson, Double top, Double left, Double bottom,
+	public Map<String, Long> getFilteredGrid(String filterJson, Double top, Double left, Double bottom,
 			Double right, Integer precision) {
 		checkGridPrecision(precision);
-		List<ClassificationTaxon> taxa = parseClassificationTaxa(taxaJson);
+		GridFilter filter = parseGridFilter(filterJson);
 
 		String parquetPath = getTaxonGridParquetPath();
 		if (parquetPath == null) {
 			logger.error("GBIF parquet file path not configured");
 			return new LinkedHashMap<>();
 		}
-		if (!hasClassificationColumns(parquetPath)) {
+		if (!filter.taxa.isEmpty() && !hasClassificationColumns(parquetPath)) {
 			return new LinkedHashMap<>();
 		}
 
-		// one condition per taxon; any of them is enough. Column names come from
-		// CLASSIFICATION_COLUMNS, values are bound as parameters
-		List<Object> values = new ArrayList<>();
-		String conditions = taxa.stream().map(taxon -> {
-			String condition = "o." + CLASSIFICATION_COLUMNS.get(taxon.getRank()) + " = ?";
-			values.add(taxon.getName());
-			if (taxon.getKingdom() != null) {
-				condition = "(" + condition + " AND o.kingdom = ?)";
-				values.add(taxon.getKingdom());
-			}
-			return condition;
-		}).collect(Collectors.joining(" OR "));
-		String template = "SELECT st_geohash(o.decimalLatitude, o.decimalLongitude, ?) AS geohash, COUNT(*) AS count"
-				+ " FROM %s o WHERE (" + conditions + ")"
-				+ " AND o.decimalLatitude BETWEEN ? AND ? AND o.decimalLongitude BETWEEN ? AND ?"
-				+ " GROUP BY geohash";
-
-		if (precision > WHOLE_GRID_MAX_PRECISION) {
-			return queryGrid(template, parquetPath, values, precision, top, left, bottom, right);
+		if (precision > WHOLE_GRID_MAX_PRECISION || filter.taxonId != null) {
+			return filteredGrid(filter, parquetPath, precision, top, left, bottom, right);
 		}
 
-		String key = precision + "|" + taxa.stream()
-				.map(taxon -> taxon.getRank() + ":" + taxon.getName() + ":" + taxon.getKingdom())
-				.collect(Collectors.joining("|"));
-		Map<String, Long> wholeGrid = CLASSIFICATION_GRIDS.get(key);
+		String key = precision + "|" + filter.key();
+		Map<String, Long> wholeGrid = FILTERED_GRIDS.get(key);
 		if (wholeGrid == null) {
 			// built outside the lock, so a slow query doesn't hold up other groups; a failed
 			// (empty) grid is not kept, so the next request retries
-			wholeGrid = queryGrid(template, parquetPath, values, precision, null, null, null, null);
+			wholeGrid = filteredGrid(filter, parquetPath, precision, null, null, null, null);
 			if (!wholeGrid.isEmpty()) {
-				CLASSIFICATION_GRIDS.put(key, wholeGrid);
+				FILTERED_GRIDS.put(key, wholeGrid);
 			}
 		}
 		return cellsInBox(wholeGrid, top, left, bottom, right);
+	}
+
+	/** @return the filter's grid inside the bounding box (null edges: the whole world) */
+	private Map<String, Long> filteredGrid(GridFilter filter, String parquetPath, int precision, Double top,
+			Double left, Double bottom, Double right) {
+		List<Object> values = new ArrayList<>();
+		List<String> conditions = taxonConditions(filter, values);
+		if (filter.area == null) {
+			conditions.add("o.decimalLatitude BETWEEN ? AND ? AND o.decimalLongitude BETWEEN ? AND ?");
+			String template = "SELECT st_geohash(o.decimalLatitude, o.decimalLongitude, ?) AS geohash, COUNT(*) AS count"
+					+ " FROM %s o WHERE " + String.join(" AND ", conditions) + " GROUP BY geohash";
+			return queryGrid(template, parquetPath, values, precision, top, left, bottom, right);
+		}
+		return queryAreaGrid(filter, parquetPath, conditions, values, precision, top, left, bottom, right);
+	}
+
+	/**
+	 * @return the conditions for the filter's taxon and taxa, adding their
+	 *         parameters to values in order
+	 */
+	private static List<String> taxonConditions(GridFilter filter, List<Object> values) {
+		List<String> conditions = new ArrayList<>();
+		if (filter.taxonId != null) {
+			conditions.add("o.ibp_taxon_id = ?");
+			values.add(filter.taxonId);
+		}
+		if (!filter.taxa.isEmpty()) {
+			// one condition per taxon; any of them is enough. Column names come from
+			// CLASSIFICATION_COLUMNS, values are bound as parameters
+			conditions.add("(" + filter.taxa.stream().map(taxon -> {
+				String condition = "o." + CLASSIFICATION_COLUMNS.get(taxon.getRank()) + " = ?";
+				values.add(taxon.getName());
+				if (taxon.getKingdom() != null) {
+					condition = "(" + condition + " AND o.kingdom = ?)";
+					values.add(taxon.getKingdom());
+				}
+				return condition;
+			}).collect(Collectors.joining(" OR ")) + ")");
+		}
+		return conditions;
+	}
+
+	/**
+	 * Grid of the records inside (or outside) an area. DuckDB's ST_Intersects
+	 * walks the whole boundary for every record, so a 57,000-vertex state boundary
+	 * takes over a minute for a few hundred thousand records. Instead DuckDB groups
+	 * the records by exact coordinates (many share a spot: 1.9 million records in
+	 * Odisha's box are about 70,000 coordinates), and JTS's indexed locator tests
+	 * each coordinate once, looking only at the boundary near it: about a third of
+	 * a second for that state, however detailed its boundary.
+	 *
+	 * @param conditions taxon conditions, whose parameters are in values
+	 */
+	private Map<String, Long> queryAreaGrid(GridFilter filter, String parquetPath, List<String> conditions,
+			List<Object> values, int precision, Double top, Double left, Double bottom, Double right) {
+		// Map bounds can go past the poles and wrap past the antimeridian
+		double north = clamp(top, -90, 90, 90);
+		double south = clamp(bottom, -90, 90, -90);
+		double east = clamp(right, -180, 180, 180);
+		double west = clamp(left, -180, 180, -180);
+
+		try {
+			return DuckDBUtil.withConnection(conn -> {
+				IndexedArea area = readArea(conn, filter.area);
+				double n = north;
+				double s = south;
+				double e = east;
+				double w = west;
+				if (!filter.outsideArea) {
+					// only records in the area's bounding box can be in the area
+					n = Math.min(n, area.north);
+					s = Math.max(s, area.south);
+					e = Math.min(e, area.east);
+					w = Math.max(w, area.west);
+					if (s > n || w > e) {
+						return new LinkedHashMap<String, Long>();
+					}
+				}
+
+				List<String> where = new ArrayList<>(conditions);
+				where.add("o.decimalLatitude BETWEEN ? AND ? AND o.decimalLongitude BETWEEN ? AND ?");
+				String query = "SELECT o.decimalLatitude AS lat, o.decimalLongitude AS lon,"
+						+ " st_geohash(o.decimalLatitude, o.decimalLongitude, ?) AS geohash, COUNT(*) AS count"
+						+ " FROM " + parquetSource(conn, parquetPath) + " o WHERE " + String.join(" AND ", where)
+						+ " GROUP BY ALL";
+				try (PreparedStatement stmt = conn.prepareStatement(query)) {
+					int i = 1;
+					stmt.setInt(i++, precision);
+					for (Object value : values) {
+						stmt.setObject(i++, value);
+					}
+					stmt.setDouble(i++, s);
+					stmt.setDouble(i++, n);
+					stmt.setDouble(i++, w);
+					stmt.setDouble(i, e);
+
+					Map<String, Long> grid = new LinkedHashMap<>();
+					long points = 0;
+					try (ResultSet rs = stmt.executeQuery()) {
+						while (rs.next()) {
+							points++;
+							if (area.contains(rs.getDouble("lon"), rs.getDouble("lat")) != filter.outsideArea) {
+								grid.merge(rs.getString("geohash"), rs.getLong("count"), Long::sum);
+							}
+						}
+					}
+					logger.debug("Tested {} points for {} grid cells {} the area at precision {}", points, grid.size(),
+							filter.outsideArea ? "outside" : "inside", precision);
+					return grid;
+				}
+			});
+		} catch (IllegalArgumentException e) {
+			throw e;
+		} catch (Exception e) {
+			logger.error("Error executing DuckDB area grid query", e);
+			return new LinkedHashMap<>();
+		}
+	}
+
+	/**
+	 * @return the area's polygons, indexed
+	 * @throws IllegalArgumentException when the area has no polygon
+	 */
+	private static IndexedArea readArea(Connection conn, String area) throws SQLException {
+		try (PreparedStatement stmt = conn.prepareStatement(AREA_POLYGONS)) {
+			stmt.setString(1, area);
+			try (ResultSet rs = stmt.executeQuery()) {
+				if (!rs.next() || rs.getBoolean("empty")) {
+					throw new IllegalArgumentException("area has no polygon");
+				}
+				Geometry polygons;
+				try {
+					polygons = new WKBReader().read(WKBReader.hexToBytes(rs.getString("wkb")));
+				} catch (ParseException e) {
+					throw new SQLException("Could not read the area's polygons", e);
+				}
+				return new IndexedArea(polygons, rs.getDouble("x0"), rs.getDouble("x1"), rs.getDouble("y0"),
+						rs.getDouble("y1"));
+			}
+		}
+	}
+
+	/**
+	 * Reads a filter: either a JSON array of taxa, or an object {"taxonId",
+	 * "taxa", "area", "outsideArea"} with any of them. The area is any GeoJSON.
+	 *
+	 * @throws IllegalArgumentException when the body is not such JSON, has
+	 *                                  nothing to filter on, or asks for
+	 *                                  outsideArea without an area or without a
+	 *                                  taxonId or taxa
+	 */
+	private static GridFilter parseGridFilter(String filterJson) {
+		if (filterJson == null || filterJson.isBlank()) {
+			throw new IllegalArgumentException("A filter body is required");
+		}
+		JsonNode root;
+		try {
+			root = MAPPER.readTree(filterJson);
+			// a String body from a generated client arrives as a JSON string literal
+			if (root != null && root.isTextual()) {
+				root = MAPPER.readTree(root.asText());
+			}
+		} catch (JsonProcessingException e) {
+			throw new IllegalArgumentException("Invalid JSON: " + e.getOriginalMessage());
+		}
+		if (root == null || !(root.isArray() || root.isObject())) {
+			throw new IllegalArgumentException(
+					"Body must be a JSON array of taxa or an object {taxonId, taxa, area, outsideArea}");
+		}
+
+		Long taxonId = null;
+		String area = null;
+		boolean outsideArea = false;
+		JsonNode taxaNode = root;
+		if (root.isObject()) {
+			JsonNode taxonIdNode = root.path("taxonId");
+			if (!taxonIdNode.isMissingNode() && !taxonIdNode.isNull()) {
+				if (!taxonIdNode.canConvertToLong()) {
+					throw new IllegalArgumentException("taxonId must be a number");
+				}
+				taxonId = taxonIdNode.asLong();
+			}
+			JsonNode areaNode = root.path("area");
+			if (!areaNode.isMissingNode() && !areaNode.isNull()) {
+				area = GeoJsonUtil.toGeometryCollection(areaNode.toString());
+			}
+			outsideArea = root.path("outsideArea").asBoolean(false);
+			taxaNode = root.path("taxa");
+		}
+		List<ClassificationTaxon> taxa = taxaNode.isMissingNode() || taxaNode.isNull() ? List.of()
+				: parseClassificationTaxa(taxaNode);
+
+		if (outsideArea && area == null) {
+			throw new IllegalArgumentException("outsideArea needs an area");
+		}
+		// outside an area without a taxon would test every distinct point of the file
+		if (outsideArea && taxonId == null && taxa.isEmpty()) {
+			throw new IllegalArgumentException("outsideArea needs a taxonId or taxa");
+		}
+		if (taxonId == null && taxa.isEmpty() && area == null) {
+			throw new IllegalArgumentException(
+					"Give a taxonId, taxa or an area to filter on; GET /grid returns all records");
+		}
+		return new GridFilter(taxonId, taxa, area, outsideArea);
+	}
+
+	/** @return hex SHA-256 of the text, a short key for a large area */
+	private static String sha256(String text) {
+		try {
+			return HexFormat.of().formatHex(
+					MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
+		} catch (NoSuchAlgorithmException e) {
+			throw new IllegalStateException(e);
+		}
 	}
 
 	/**
@@ -731,17 +996,13 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 	 *         dropped, duplicates removed and sorted, so the same taxa in any order
 	 *         give the same grid key
 	 */
-	private static List<ClassificationTaxon> parseClassificationTaxa(String taxaJson) {
+	private static List<ClassificationTaxon> parseClassificationTaxa(JsonNode taxaNode) {
 		List<ClassificationTaxon> taxa;
 		try {
-			taxa = taxaJson == null ? null
-					: MAPPER.readValue(taxaJson, new TypeReference<List<ClassificationTaxon>>() {
-					});
-		} catch (JsonProcessingException e) {
-			throw new IllegalArgumentException("Body must be a JSON array of {rank, name, kingdom}");
-		}
-		if (taxa == null || taxa.isEmpty()) {
-			throw new IllegalArgumentException("At least one taxon is required");
+			taxa = MAPPER.convertValue(taxaNode, new TypeReference<List<ClassificationTaxon>>() {
+			});
+		} catch (IllegalArgumentException e) {
+			throw new IllegalArgumentException("taxa must be a JSON array of {rank, name, kingdom}");
 		}
 		if (taxa.size() > MAX_CLASSIFICATION_TAXA) {
 			throw new IllegalArgumentException("At most " + MAX_CLASSIFICATION_TAXA + " taxa are allowed");
@@ -855,8 +1116,16 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 						}
 					}
 
-					logger.debug("Found {} grid cells for filter {} at precision {}", grid.size(), filterValues,
-							precision);
+					if (logger.isDebugEnabled()) {
+						// an area can be megabytes of GeoJSON, so only its length is logged
+						logger.debug("Found {} grid cells for filter {} at precision {}", grid.size(),
+								filterValues.stream()
+										.map(value -> value instanceof String text && text.length() > 100
+												? "<" + text.length() + " chars>"
+												: String.valueOf(value))
+										.toList(),
+								precision);
+					}
 					return grid;
 				}
 			});
