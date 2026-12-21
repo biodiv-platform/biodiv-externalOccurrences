@@ -104,6 +104,12 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 	private static final String IN_AREA = IN_EXTENT
 		+ " AND ST_Intersects(area.a, ST_Point(o.decimalLongitude, o.decimalLatitude))";
 
+	/**
+	 * Occurrences with no IUCN category are counted as N/A, so the IUCN totals add
+	 * up to the species group totals and the N/A filter finds them.
+	 */
+	private static final String IUCN_CATEGORY = "COALESCE(o.iucnRedListCategory, 'N/A')";
+
 	private static String buildCountQueryTemplate() {
 		return "SELECT COUNT(DISTINCT o.scientificName) as totalSpecies, COUNT(*) as totalRecords"
 			+ " FROM %s o, search_area(?, ?, ?) area"
@@ -134,17 +140,16 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 			+ "    SELECT unnest(['CR', 'EN', 'VU', 'NT', 'LC', 'DD', 'NE']) as category"
 			+ "), "
 			+ "observed_counts AS ("
-			+ "    SELECT o.iucnRedListCategory, COUNT(*) as totalCount, COUNT(DISTINCT o.scientificName) as uniqueSpeciesCount"
+			+ "    SELECT " + IUCN_CATEGORY + " as iucnRedListCategory, COUNT(*) as totalCount, COUNT(DISTINCT o.scientificName) as uniqueSpeciesCount"
 			+ "    FROM %s o, search_area(?, ?, ?) area"
 			+ "    WHERE" + IN_AREA
-			+ "      AND o.iucnRedListCategory IS NOT NULL"
-			+ "    GROUP BY o.iucnRedListCategory"
+			+ "    GROUP BY 1"
 			+ ") "
-			+ "SELECT ac.category as iucnRedListCategory, "
+			+ "SELECT COALESCE(ac.category, oc.iucnRedListCategory) as iucnRedListCategory, "
 			+ "    COALESCE(oc.totalCount, 0) as totalCount, "
 			+ "    COALESCE(oc.uniqueSpeciesCount, 0) as uniqueSpeciesCount "
 			+ "FROM all_categories ac "
-			+ "LEFT JOIN observed_counts oc ON ac.category = oc.iucnRedListCategory "
+			+ "FULL OUTER JOIN observed_counts oc ON ac.category = oc.iucnRedListCategory "
 			+ "ORDER BY totalCount DESC";
 	}
 
@@ -225,7 +230,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 			filterClause += " AND o.species_group = ?";
 		}
 		if (iucnCategory != null && !iucnCategory.isEmpty()) {
-			filterClause += " AND o.iucnRedListCategory = ?";
+			filterClause += " AND " + IUCN_CATEGORY + " = ?";
 		}
 		return filterClause;
 	}
