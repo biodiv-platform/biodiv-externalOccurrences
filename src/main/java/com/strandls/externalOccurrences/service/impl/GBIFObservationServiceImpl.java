@@ -9,6 +9,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -668,6 +670,18 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 	private static final String[] CLASSIFICATION_COLUMN_NAMES = { "kingdom", "phylum", "class", "order", "family",
 			"genus", "species" };
 	private static final int MAX_CLASSIFICATION_TAXA = 100;
+	private static final int MAX_DATE_RANGES = 100;
+
+	/**
+	 * Days a record's event date can fall in, both ends included; a null end is
+	 * open. A record matches on its year, month and day, so records dated to a
+	 * year, a month or a range of days don't
+	 */
+	private record DateRange(LocalDate from, LocalDate to) {
+		private String key() {
+			return from + "/" + to;
+		}
+	}
 
 	/**
 	 * Zoomed-out filtered grids (precision up to WHOLE_GRID_MAX_PRECISION) of the
@@ -697,12 +711,16 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 		private final String area;
 		/** true keeps the records outside the area instead of inside */
 		private final boolean outsideArea;
+		/** event date ranges, any of which matches; empty for none */
+		private final List<DateRange> dates;
 
-		private GridFilter(Long taxonId, List<ClassificationTaxon> taxa, String area, boolean outsideArea) {
+		private GridFilter(Long taxonId, List<ClassificationTaxon> taxa, String area, boolean outsideArea,
+				List<DateRange> dates) {
 			this.taxonId = taxonId;
 			this.taxa = taxa;
 			this.area = area;
 			this.outsideArea = outsideArea;
+			this.dates = dates;
 		}
 
 		/** @return a key that is the same for the same filter, for the kept grids */
@@ -710,7 +728,9 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 			String taxaKey = taxa.stream()
 					.map(taxon -> taxon.getRank() + ":" + taxon.getName() + ":" + taxon.getKingdom())
 					.collect(Collectors.joining("|"));
-			return taxonId + "|" + taxaKey + "|" + (area == null ? null : sha256(area)) + "|" + outsideArea;
+			String datesKey = dates.stream().map(DateRange::key).collect(Collectors.joining(","));
+			return taxonId + "|" + taxaKey + "|" + (area == null ? null : sha256(area)) + "|" + outsideArea + "|"
+					+ datesKey;
 		}
 	}
 
@@ -759,6 +779,9 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 		if (!filter.taxa.isEmpty() && !hasClassificationColumns(parquetPath)) {
 			return new LinkedHashMap<>();
 		}
+		if (!filter.dates.isEmpty() && !hasDayColumn(parquetPath)) {
+			return new LinkedHashMap<>();
+		}
 
 		if (precision > WHOLE_GRID_MAX_PRECISION || filter.taxonId != null) {
 			return filteredGrid(filter, parquetPath, precision, top, left, bottom, right);
@@ -792,7 +815,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 	}
 
 	/**
-	 * @return the conditions for the filter's taxon and taxa, adding their
+	 * @return the conditions for the filter's taxon, taxa and dates, adding their
 	 *         parameters to values in order
 	 */
 	private static List<String> taxonConditions(GridFilter filter, List<Object> values) {
@@ -814,6 +837,22 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 				return condition;
 			}).collect(Collectors.joining(" OR ")) + ")");
 		}
+		if (!filter.dates.isEmpty()) {
+			// one condition per range; any of them is enough. make_date is null for a
+			// record without a day, so it never matches
+			conditions.add("(" + filter.dates.stream().map(range -> {
+				List<String> ends = new ArrayList<>();
+				if (range.from() != null) {
+					ends.add("make_date(o.year, o.month, o.day) >= CAST(? AS DATE)");
+					values.add(range.from().toString());
+				}
+				if (range.to() != null) {
+					ends.add("make_date(o.year, o.month, o.day) <= CAST(? AS DATE)");
+					values.add(range.to().toString());
+				}
+				return "(" + String.join(" AND ", ends) + ")";
+			}).collect(Collectors.joining(" OR ")) + ")");
+		}
 		return conditions;
 	}
 
@@ -826,7 +865,7 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 	 * each coordinate once, looking only at the boundary near it: about a third of
 	 * a second for that state, however detailed its boundary.
 	 *
-	 * @param conditions taxon conditions, whose parameters are in values
+	 * @param conditions taxon and date conditions, whose parameters are in values
 	 */
 	private Map<String, Long> queryAreaGrid(GridFilter filter, String parquetPath, List<String> conditions,
 			List<Object> values, int precision, Double top, Double left, Double bottom, Double right) {
@@ -919,7 +958,8 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 
 	/**
 	 * Reads a filter: either a JSON array of taxa, or an object {"taxonId",
-	 * "taxa", "area", "outsideArea"} with any of them. The area is any GeoJSON.
+	 * "taxa", "area", "outsideArea", "dates"} with any of them. The area is any
+	 * GeoJSON; dates is an array of {"from", "to"} ISO dates.
 	 *
 	 * @throws IllegalArgumentException when the body is not such JSON, has
 	 *                                  nothing to filter on, or asks for
@@ -942,12 +982,13 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 		}
 		if (root == null || !(root.isArray() || root.isObject())) {
 			throw new IllegalArgumentException(
-					"Body must be a JSON array of taxa or an object {taxonId, taxa, area, outsideArea}");
+					"Body must be a JSON array of taxa or an object {taxonId, taxa, area, outsideArea, dates}");
 		}
 
 		Long taxonId = null;
 		String area = null;
 		boolean outsideArea = false;
+		List<DateRange> dates = List.of();
 		JsonNode taxaNode = root;
 		if (root.isObject()) {
 			JsonNode taxonIdNode = root.path("taxonId");
@@ -962,6 +1003,10 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 				area = GeoJsonUtil.toGeometryCollection(areaNode.toString());
 			}
 			outsideArea = root.path("outsideArea").asBoolean(false);
+			JsonNode datesNode = root.path("dates");
+			if (!datesNode.isMissingNode() && !datesNode.isNull()) {
+				dates = parseDateRanges(datesNode);
+			}
 			taxaNode = root.path("taxa");
 		}
 		List<ClassificationTaxon> taxa = taxaNode.isMissingNode() || taxaNode.isNull() ? List.of()
@@ -974,11 +1019,59 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 		if (outsideArea && taxonId == null && taxa.isEmpty()) {
 			throw new IllegalArgumentException("outsideArea needs a taxonId or taxa");
 		}
-		if (taxonId == null && taxa.isEmpty() && area == null) {
+		if (taxonId == null && taxa.isEmpty() && area == null && dates.isEmpty()) {
 			throw new IllegalArgumentException(
-					"Give a taxonId, taxa or an area to filter on; GET /grid returns all records");
+					"Give a taxonId, taxa, an area or dates to filter on; GET /grid returns all records");
 		}
-		return new GridFilter(taxonId, taxa, area, outsideArea);
+		return new GridFilter(taxonId, taxa, area, outsideArea, dates);
+	}
+
+	/**
+	 * @return the date ranges in the JSON array, duplicates removed and sorted, so
+	 *         the same ranges in any order give the same grid key
+	 * @throws IllegalArgumentException when it is not an array of up to
+	 *                                  MAX_DATE_RANGES {"from", "to"} objects with
+	 *                                  ISO dates, at least one end each and from
+	 *                                  not after to
+	 */
+	private static List<DateRange> parseDateRanges(JsonNode datesNode) {
+		if (!datesNode.isArray()) {
+			throw new IllegalArgumentException("dates must be an array of {from, to}");
+		}
+		if (datesNode.size() > MAX_DATE_RANGES) {
+			throw new IllegalArgumentException("At most " + MAX_DATE_RANGES + " date ranges");
+		}
+		List<DateRange> ranges = new ArrayList<>();
+		for (JsonNode rangeNode : datesNode) {
+			if (!rangeNode.isObject()) {
+				throw new IllegalArgumentException("Each date range must be an object {from, to}");
+			}
+			LocalDate from = parseDate(rangeNode.path("from"), "from");
+			LocalDate to = parseDate(rangeNode.path("to"), "to");
+			if (from == null && to == null) {
+				throw new IllegalArgumentException("A date range needs a from or a to");
+			}
+			if (from != null && to != null && from.isAfter(to)) {
+				throw new IllegalArgumentException("Date range " + from + " to " + to + " ends before it starts");
+			}
+			ranges.add(new DateRange(from, to));
+		}
+		return ranges.stream().distinct().sorted((a, b) -> a.key().compareTo(b.key())).toList();
+	}
+
+	/**
+	 * @return the ISO date (yyyy-MM-dd), or null when missing
+	 * @throws IllegalArgumentException when it is not one
+	 */
+	private static LocalDate parseDate(JsonNode dateNode, String name) {
+		if (dateNode.isMissingNode() || dateNode.isNull()) {
+			return null;
+		}
+		try {
+			return LocalDate.parse(dateNode.asText());
+		} catch (DateTimeParseException e) {
+			throw new IllegalArgumentException(name + " must be a date like 2023-07-01, not " + dateNode);
+		}
 	}
 
 	/** @return hex SHA-256 of the text, a short key for a large area */
@@ -1038,6 +1131,26 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 				if (!all) {
 					logger.error("{} has no GBIF classification columns ({}); rebuild it to use the classification grid",
 							parquetPath, String.join(", ", CLASSIFICATION_COLUMN_NAMES));
+				}
+				return all;
+			} catch (SQLException e) {
+				logger.error("Could not read the columns of {}", parquetPath, e);
+				return null;
+			}
+		});
+		return Boolean.TRUE.equals(has);
+	}
+
+	/**
+	 * @return whether the grid file has the day column the date ranges need,
+	 *         logging an error once when it doesn't
+	 */
+	private boolean hasDayColumn(String parquetPath) {
+		Boolean has = PARQUET_HAS_COLUMNS.computeIfAbsent(parquetPath + "#day", key -> {
+			try {
+				boolean all = DuckDBUtil.withConnection(conn -> hasColumns(conn, parquetPath, "year", "month", "day"));
+				if (!all) {
+					logger.error("{} has no day column; rebuild it to filter by date", parquetPath);
 				}
 				return all;
 			} catch (SQLException e) {

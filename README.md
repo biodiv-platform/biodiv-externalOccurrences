@@ -66,7 +66,7 @@ A zoomed-out view covers nearly every record, so a query at precision 4 or less 
 
 ### Filtered grid
 
-`POST /v1/gbif/grid` takes the same query params and returns the same `{geohash: count}` for the records in `gbif_taxon_grid_parquet_path` that match the filter in the body. Records with no IBP match count too. IBP uses it for user groups: the group homepage map applies the group's taxonomic and spatial rules, and the species and observation maps inside a group show the records outside the group's area separately.
+`POST /v1/gbif/grid` takes the same query params and returns the same `{geohash: count}` for the records in `gbif_taxon_grid_parquet_path` that match the filter in the body. Records with no IBP match count too. IBP uses it for user groups: the group homepage map applies the group's taxonomic, spatial and observed-date rules, and the species and observation maps inside a group show the records outside the group's area separately.
 
 The body is an object with any of these; all the given ones have to match:
 
@@ -76,6 +76,7 @@ The body is an object with any of these; all the given ones have to match:
 | `taxa` | Up to 100 taxa by GBIF's own classification; a record in any of them matches. Each is `{"rank", "name", "kingdom"}`: `rank` is `kingdom`, `phylum`, `class`, `order`, `family`, `genus` or `species` (the column to look in), `name` the value of that column, e.g. `Hesperiidae` or `Panthera tigris`, and `kingdom` (optional) also has to match, for genus and species names used in more than one kingdom, e.g. *Oenanthe* (a bird and a plant genus) |
 | `area` | Any GeoJSON; its polygons are the area, made valid as for the CCA endpoints but without a buffer. A record on the boundary is in the area |
 | `outsideArea` | `true` keeps the records outside `area` instead of inside; needs a `taxonId` or `taxa` |
+| `dates` | Up to 100 date ranges; a record in any of them matches. Each is `{"from", "to"}` with ISO dates (`2023-07-01`), both days included; either end can be left out for an open range. A record matches on its `year`, `month` and `day`, so records dated only to a year or a month, or to a range of days, never match |
 
 A plain JSON array is read as `taxa`.
 
@@ -84,10 +85,11 @@ POST /externalOccurrences-api/api/v1/gbif/grid?top=38&left=65&bottom=5&right=100
 Content-Type: application/json
 
 {"taxa": [{"rank": "family", "name": "Hesperiidae"}, {"rank": "genus", "name": "Oenanthe", "kingdom": "Animalia"}],
- "area": {"type": "Polygon", "coordinates": [[[76.2, 11.1], [77.1, 11.1], [77.1, 11.8], [76.2, 11.8], [76.2, 11.1]]]}}
+ "area": {"type": "Polygon", "coordinates": [[[76.2, 11.1], [77.1, 11.1], [77.1, 11.8], [76.2, 11.8], [76.2, 11.1]]]},
+ "dates": [{"from": "2023-07-01", "to": "2023-09-30"}]}
 ```
 
-A rank outside the list, a taxon without a name, more than 100 taxa, invalid GeoJSON, an `area` without a polygon, `outsideArea` without an `area` or without a `taxonId` or `taxa`, or a body with nothing to filter on return `400`. At precision 4 or less, filters without a `taxonId` keep the grid of the whole file in memory as for `GET`, per filter (the same taxa in any order share one grid); the 200 most recently used are kept. If the grid file has no classification columns, a filter with `taxa` returns an empty grid and the log says to rebuild it.
+A rank outside the list, a taxon without a name, more than 100 taxa, invalid GeoJSON, an `area` without a polygon, `outsideArea` without an `area` or without a `taxonId` or `taxa`, a date that isn't `yyyy-MM-dd`, a date range with neither end or that ends before it starts, more than 100 date ranges, or a body with nothing to filter on return `400`. At precision 4 or less, filters without a `taxonId` keep the grid of the whole file in memory as for `GET`, per filter (the same taxa in any order share one grid); the 200 most recently used are kept. If the grid file has no classification columns, a filter with `taxa` returns an empty grid and the log says to rebuild it; likewise a filter with `dates` when it has no `day` column.
 
 DuckDB's `ST_Intersects` walks the whole boundary for every record, so testing records against a detailed boundary is slow: a 57,000-vertex state boundary takes over a minute for a few hundred thousand records. Instead, DuckDB counts the records in the area's bounding box per exact coordinate (many share a spot: 1.9 million records in Odisha's box are about 70,000 coordinates), and the service tests each coordinate once with JTS's `IndexedPointInAreaLocator`, which indexes the boundary so a test looks only at the edges near the point. The counts of the coordinates in the area are added up per geohash cell: about half a second for that state, however detailed its boundary. Nothing is stored; the area is read and indexed for each request (under 0.1 s for that boundary).
 
