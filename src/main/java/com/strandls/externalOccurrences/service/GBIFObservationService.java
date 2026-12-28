@@ -121,4 +121,20 @@ public interface GBIFObservationService {
 	 * @return Counts per year and month, and the taxon's earliest and latest year
 	 */
 	MonthYearResponse getTaxonMonthYear(Long taxonId, Integer minYear, Integer maxYear);
+
+	/**
+	 * Count an IBP taxon's GBIF occurrences inside an area per year and month, for
+	 * the temporal distribution chart of a species inside a user group's area.
+	 * Records without a year or month are left out.
+	 *
+	 * @param taxonId  IBP taxon id (ibp_taxon_id)
+	 * @param areaJson {"encodedArea": [[ring, ...], ...]}: polygons, each its
+	 *                 rings (the outer ring first) as encoded polylines
+	 *                 (PolylineUtil)
+	 * @param minYear  First year to count; null for no lower limit
+	 * @param maxYear  Last year to count; null for no upper limit
+	 * @return Counts per year and month, and the earliest and latest year of the
+	 *         taxon's records inside the area
+	 */
+	MonthYearResponse getTaxonAreaMonthYear(Long taxonId, String areaJson, Integer minYear, Integer maxYear);
 }

@@ -93,6 +93,21 @@ DuckDB's `ST_Intersects` walks the whole boundary for every record, so testing r
 
 Geohashes come from `st_geohash` in the [pintail](https://duckdb.org/community_extensions/extensions/pintail) community extension. pintail needs DuckDB 1.5.5 or later.
 
+### Month-year counts
+
+`GET /v1/gbif/taxon/{taxonId}/month-year?minYear=&maxYear=` returns the records matched to an IBP taxon per year and month, for the temporal distribution chart on a species page: `{"minYear", "maxYear", "counts": [{"year", "month", "count"}]}`, where `minYear` and `maxYear` are the taxon's earliest and latest year and `counts` covers the years asked for (all when empty). Records without a year or month are left out.
+
+`POST /v1/gbif/taxon/{taxonId}/month-year?minYear=&maxYear=` returns the same for the taxon's records inside the area in the body. IBP uses it for a species page inside a user group with a spatial rule. The area is sent as encoded polylines, about a tenth of its GeoJSON size (a 57,000-point state boundary is 2.1 MB of GeoJSON, 180 KB encoded): `encodedArea` is an array of polygons, each an array of rings, the outer ring first, then its holes, each ring a [Google encoded polyline](https://developers.google.com/maps/documentation/utilities/polylinealgorithm) (latitude first, 5 decimals, about 1 m). The area below is the square of the grid example:
+
+```
+POST /externalOccurrences-api/api/v1/gbif/taxon/164696/month-year
+Content-Type: application/json
+
+{"encodedArea": [["_~vbA_yapM?_xnD_vgC??~wnD~ugC?"]]}
+```
+
+The polygons are made valid as for the grid, and a record on the boundary is in the area. As for the area grid, DuckDB counts the taxon's records in the area's bounding box per exact coordinate, year and month, and each coordinate is tested with JTS once: for a taxon with 21,500 of its 885,000 records inside a 57,000-point state boundary, about 0.15 s. A body without `encodedArea`, a ring that isn't a valid polyline of at least 4 points, an area without a polygon, or `minYear` after `maxYear` return `400`.
+
 ## How the search area is built
 
 The service flattens the posted GeoJSON into one GeometryCollection (`GeoJsonUtil`), then every query reads the area from the `search_area(geojson, point_buffer_m, buffer_m)` macro, which `DuckDBUtil` creates at startup. It splits the points from the lines and polygons so each gets its own buffer. `ST_Buffer` works in the geometry's own units, so the macro projects each part into metres (an azimuthal equidistant projection centred on the whole input), buffers it, projects it back to lon/lat, and unions the parts. It returns the area `a`, its bounding box `x0, x1, y0, y1`, and `polygons`, the input's own polygons without a buffer.

@@ -216,4 +216,27 @@ public class GBIFObservationController {
 			throw new ExternalOccurrencesException(e);
 		}
 	}
+
+	@POST
+	@Path(ApiConstants.TAXON + "/{taxonId}" + ApiConstants.MONTH_YEAR)
+	@Consumes(MediaType.APPLICATION_JSON)
+	@Produces(MediaType.APPLICATION_JSON)
+	@Operation(summary = "Get GBIF occurrence counts per year and month for an IBP taxon inside an area", description = "Returns record counts per year and month (records with both) for occurrences matched to the IBP taxon inside the area in the body, plus the earliest and latest year of those records. Used for the temporal distribution of a species inside an IBP user group's area", responses = {
+			@ApiResponse(responseCode = "200", description = "Success", content = @Content(schema = @Schema(implementation = MonthYearResponse.class))),
+			@ApiResponse(responseCode = "400", description = "Invalid area, or minYear after maxYear", content = @Content(schema = @Schema(implementation = String.class))),
+			@ApiResponse(responseCode = "500", description = "Could not get the data", content = @Content(schema = @Schema(implementation = String.class))) })
+	public Response getTaxonAreaMonthYear(@Parameter(description = "IBP taxon id") @PathParam("taxonId") Long taxonId,
+			@Parameter(description = "First year to count; all years when empty") @QueryParam("minYear") Integer minYear,
+			@Parameter(description = "Last year to count; all years when empty") @QueryParam("maxYear") Integer maxYear,
+			@Parameter(description = "{\"encodedArea\": [[ring, ...], ...]}: the area's polygons, each an array of "
+					+ "rings (the outer ring first) as encoded polylines (Google's algorithm, latitude first, 5 "
+					+ "decimals)") String area)
+			throws ExternalOccurrencesException {
+		try {
+			MonthYearResponse response = gbifObservationService.getTaxonAreaMonthYear(taxonId, area, minYear, maxYear);
+			return Response.status(Status.OK).entity(response).build();
+		} catch (Exception e) {
+			throw new ExternalOccurrencesException(e);
+		}
+	}
 }

@@ -12,6 +12,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -51,6 +52,7 @@ import com.strandls.externalOccurrences.pojo.response.SpeciesGroupAggregationRes
 import com.strandls.externalOccurrences.service.GBIFObservationService;
 import com.strandls.externalOccurrences.util.DuckDBUtil;
 import com.strandls.externalOccurrences.util.GeoJsonUtil;
+import com.strandls.externalOccurrences.util.PolylineUtil;
 
 public class GBIFObservationServiceImpl implements GBIFObservationService {
 
@@ -1229,6 +1231,126 @@ public class GBIFObservationServiceImpl implements GBIFObservationService {
 			logger.error("Error executing DuckDB taxon month-year query", e);
 			return new MonthYearResponse(null, null, new ArrayList<>());
 		}
+	}
+
+	/**
+	 * Record count per coordinate, year and month for one IBP taxon inside a
+	 * bounding box (south, north, west, east), to be tested against an area
+	 */
+	private static final String TAXON_AREA_MONTH_YEAR_QUERY_TEMPLATE = "SELECT o.decimalLatitude AS lat,"
+			+ " o.decimalLongitude AS lon, o.year AS year, o.month AS month, COUNT(*) AS count"
+			+ " FROM %s o"
+			+ " WHERE o.ibp_taxon_id = ? AND o.month BETWEEN 1 AND 12 AND o.year IS NOT NULL"
+			+ " AND o.decimalLatitude BETWEEN ? AND ? AND o.decimalLongitude BETWEEN ? AND ?"
+			+ " GROUP BY ALL";
+
+	@Override
+	public MonthYearResponse getTaxonAreaMonthYear(Long taxonId, String areaJson, Integer minYear, Integer maxYear) {
+		if (taxonId == null) {
+			throw new IllegalArgumentException("taxonId is required");
+		}
+		if (minYear != null && maxYear != null && minYear > maxYear) {
+			throw new IllegalArgumentException("minYear must not be after maxYear");
+		}
+		String area = parseEncodedArea(areaJson);
+
+		try {
+			Map<Integer, Long> counts = DuckDBUtil.withConnection(conn -> {
+				String parquetPath = getTaxonMonthYearParquetPath(conn);
+				if (parquetPath == null) {
+					logger.error("GBIF parquet file path not configured");
+					return new TreeMap<Integer, Long>();
+				}
+				return taxonAreaMonthYearCounts(conn, parquetPath, taxonId, area);
+			});
+			return toMonthYearResponse(counts, minYear, maxYear);
+		} catch (IllegalArgumentException e) {
+			throw e;
+		} catch (Exception e) {
+			logger.error("Error executing DuckDB taxon area month-year query", e);
+			return new MonthYearResponse(null, null, new ArrayList<>());
+		}
+	}
+
+	/**
+	 * @return the area in the body, {"encodedArea": [[ring, ...], ...]}, as a
+	 *         flat GeometryCollection
+	 * @throws IllegalArgumentException when the body is not such JSON
+	 */
+	private static String parseEncodedArea(String areaJson) {
+		if (areaJson == null || areaJson.isBlank()) {
+			throw new IllegalArgumentException("A body {\"encodedArea\": [...]} is required");
+		}
+		JsonNode root;
+		try {
+			root = MAPPER.readTree(areaJson);
+			// a String body from a generated client arrives as a JSON string literal
+			if (root != null && root.isTextual()) {
+				root = MAPPER.readTree(root.asText());
+			}
+		} catch (JsonProcessingException e) {
+			throw new IllegalArgumentException("Invalid JSON: " + e.getOriginalMessage());
+		}
+		JsonNode encodedArea = root == null ? null : root.path("encodedArea");
+		if (encodedArea == null || encodedArea.isMissingNode() || encodedArea.isNull()) {
+			throw new IllegalArgumentException("Body must be an object {\"encodedArea\": [...]}");
+		}
+		return GeoJsonUtil.toGeometryCollection(PolylineUtil.toMultiPolygon(encodedArea));
+	}
+
+	/**
+	 * @return record count per year * 100 + month of the taxon's records inside
+	 *         the area, in order. As for the area grid, DuckDB groups the records in
+	 *         the area's bounding box by exact coordinates, and each coordinate is
+	 *         tested once with JTS, though it comes back once per month it has
+	 *         records in
+	 */
+	private Map<Integer, Long> taxonAreaMonthYearCounts(Connection conn, String parquetPath, Long taxonId,
+			String area) throws SQLException {
+		IndexedArea indexedArea = readArea(conn, area);
+		Map<Integer, Long> counts = new TreeMap<>();
+		String query = String.format(TAXON_AREA_MONTH_YEAR_QUERY_TEMPLATE, parquetSource(conn, parquetPath));
+		try (PreparedStatement stmt = conn.prepareStatement(query)) {
+			stmt.setLong(1, taxonId);
+			stmt.setDouble(2, indexedArea.south);
+			stmt.setDouble(3, indexedArea.north);
+			stmt.setDouble(4, indexedArea.west);
+			stmt.setDouble(5, indexedArea.east);
+
+			Map<String, Boolean> tested = new HashMap<>();
+			try (ResultSet rs = stmt.executeQuery()) {
+				while (rs.next()) {
+					double lat = rs.getDouble("lat");
+					double lon = rs.getDouble("lon");
+					if (tested.computeIfAbsent(lat + "," + lon, key -> indexedArea.contains(lon, lat))) {
+						counts.merge(rs.getInt("year") * 100 + rs.getInt("month"), rs.getLong("count"), Long::sum);
+					}
+				}
+			}
+			logger.debug("Tested {} points of taxon {} for {} year-months inside the area", tested.size(), taxonId,
+					counts.size());
+		}
+		return counts;
+	}
+
+	/**
+	 * @return the counts between minYear and maxYear (all when null), with the
+	 *         earliest and latest year of all the counts, as getTaxonMonthYear
+	 */
+	private static MonthYearResponse toMonthYearResponse(Map<Integer, Long> counts, Integer minYear,
+			Integer maxYear) {
+		MonthYearResponse response = new MonthYearResponse(null, null, new ArrayList<>());
+		counts.forEach((yearMonth, count) -> {
+			int year = yearMonth / 100;
+			if (response.getMinYear() == null) {
+				response.setMinYear(year);
+			}
+			response.setMaxYear(year);
+			if ((minYear == null || year >= minYear) && (maxYear == null || year <= maxYear)) {
+				response.getCounts().add(new MonthYearCount(year, yearMonth % 100, count));
+			}
+		});
+		return response;
 	}
 
 	/**
